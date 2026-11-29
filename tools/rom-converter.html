@@ -130,6 +130,12 @@ section { display: grid; gap: 10px; min-width: 0; }
 .chip.bad { color: var(--bad); }
 .namerow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .namerow label { font-size: 13px; color: var(--muted); }
+.namerow input[type="text"] { width: 22ch; }
+.namemsg { font-size: 13px; color: var(--muted); }
+.namemsg.bad { color: var(--bad); }
+.suggest { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+button.small { font: 13px var(--font-mono); padding: 3px 8px; border-radius: 4px; }
+button.small:hover:not(:disabled) { border-color: var(--accent); }
 .notes { margin: 0; padding-left: 18px; font-size: 13px; color: var(--warn); }
 .notes.bad { color: var(--bad); }
 
@@ -214,7 +220,8 @@ footer { font-size: 13px; color: var(--muted); display: grid; gap: 4px; }
     <h2 id="h-carts">2 · Check the conversion</h2>
     <div class="carts" id="carts">
       <p class="empty" id="empty">Nothing yet. Each ROM you add shows up here with its cartridge header: title,
-        mapper, Color support, save RAM and checksums. The name field is what you type after <code>/fgb play</code>.</p>
+        mapper, Color support, save RAM and checksums. The name field is what you type after <code>/fgb play</code>:
+        change it to something short, or pick one of the suggested names.</p>
     </div>
   </section>
 
@@ -334,11 +341,26 @@ function luaValue(v) {
 }
 
 function sanitizeName(s) {
-  const n = s.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  const n = s.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "");
   if (!n) throw new RomError("Couldn't make a name from this file. Type one in the name field.");
   return n;
 }
 const stem = (fileName) => fileName.replace(/\.[^.]*$/, "") || fileName;
+// Default name: the file name without "(USA)", "(V1.1)", "[!]"-style tags (same as rom2lua.py).
+function defaultName(fileName) {
+  const s = stem(fileName);
+  const short = s.replace(/\([^)]*\)|\[[^\]]*\]/g, " ");
+  try { return sanitizeName(short); } catch (e) { return sanitizeName(s); }
+}
+// Shorter names to offer as one-click choices: the first word, and the cartridge title.
+function nameSuggestions(it) {
+  const out = [];
+  const add = (s) => { try { const n = sanitizeName(s); if (!out.includes(n)) out.push(n); } catch (e) {} };
+  add(defaultName(it.fileName).split(/[-_]/)[0]);
+  if (it.header && it.header.title) add(it.header.title);
+  add(defaultName(it.fileName));
+  return out.filter((n) => n !== it.name);
+}
 
 // -> { name, text, header, warnings, size }
 async function convert(rom, fileName, name) {
@@ -353,7 +375,7 @@ async function convert(rom, fileName, name) {
   if (!hdr.headerChecksumOk) warnings.push("header checksum mismatch (real hardware would refuse to boot)");
   if (!hdr.globalChecksumOk) warnings.push("global checksum mismatch (harmless; hardware ignores it)");
 
-  name = sanitizeName(name || stem(fileName));
+  name = name ? sanitizeName(name) : defaultName(fileName);
   const nbanks = rom.length / BANK;
   const sha1 = await sha1Hex(rom);
   const lines = [
@@ -594,15 +616,49 @@ function render() {
     lab.htmlFor = "name-" + it.id; lab.textContent = "Name";
     const inp = document.createElement("input");
     inp.type = "text"; inp.id = "name-" + it.id; inp.value = it.name; inp.spellcheck = false;
-    inp.addEventListener("change", () => rename(it, inp.value));
-    row.append(lab, inp);
+    inp.maxLength = 60; inp.autocomplete = "off";
+    inp.setAttribute("aria-describedby", "namemsg-" + it.id);
     const play = document.createElement("span");
     play.className = "hint";
     play.append("In game: ");
     const c = document.createElement("code"); c.textContent = "/fgb play " + it.name;
     play.appendChild(c);
-    row.appendChild(play);
+    const copy = document.createElement("button");
+    copy.type = "button"; copy.className = "small"; copy.textContent = "Copy";
+    copy.setAttribute("aria-label", "Copy the /fgb play command");
+    copy.addEventListener("click", () => copyText(c.textContent, copy, c));
+    const msg = document.createElement("span");
+    msg.className = "namemsg"; msg.id = "namemsg-" + it.id; msg.setAttribute("aria-live", "polite");
+    // Live preview while typing; the name is applied on Enter or when the field loses focus.
+    const preview = () => {
+      let n = null;
+      try { n = sanitizeName(inp.value); } catch (e) {}
+      if (!n) { msg.textContent = "Type a name: letters, digits, - or _"; msg.className = "namemsg bad"; }
+      else if (n !== inp.value.trim()) { msg.textContent = `becomes “${n}”`; msg.className = "namemsg"; }
+      else if (n !== it.name && names.includes(n)) { msg.textContent = "another ROM already has this name"; msg.className = "namemsg bad"; }
+      else { msg.textContent = ""; msg.className = "namemsg"; }
+      c.textContent = "/fgb play " + (n || it.name);
+      copy.disabled = !n;
+    };
+    inp.addEventListener("input", preview);
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.blur(); else if (e.key === "Escape") { inp.value = it.name; preview(); } });
+    inp.addEventListener("change", () => rename(it, inp.value));
+    row.append(lab, inp, play, copy, msg);
     card.appendChild(row);
+
+    const sugg = nameSuggestions(it).filter((n) => !names.includes(n));
+    if (sugg.length) {
+      const srow = document.createElement("div"); srow.className = "suggest";
+      srow.append("Shorter: ");
+      for (const n of sugg) {
+        const b = document.createElement("button");
+        b.type = "button"; b.className = "small"; b.textContent = n;
+        b.setAttribute("aria-label", `Rename to ${n}`);
+        b.addEventListener("click", () => rename(it, n));
+        srow.appendChild(b);
+      }
+      card.appendChild(srow);
+    }
 
     const notes = [...it.warnings];
     if (!SUPPORTED_CARTS.has(h.cartType)) notes.unshift(`The emulator doesn't support ${h.cartName} cartridges yet, so this ROM will convert but won't start.`);
@@ -638,10 +694,23 @@ function updatePack(dupes) {
 async function rename(it, value) {
   try {
     const name = sanitizeName(value);
-    const r = await convert(it.bytes, it.fileName, name);
-    Object.assign(it, { name: r.name, text: r.text, size: r.text.length });
-  } catch (e) { /* keep the old name */ }
+    if (name !== it.name) {
+      const r = await convert(it.bytes, it.fileName, name);
+      Object.assign(it, { name: r.name, text: r.text, size: r.text.length });
+    }
+  } catch (e) { /* invalid: keep the old name */ }
   render();
+}
+
+async function copyText(text, btn, codeEl) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {}
+  if (!ok) { // clipboard blocked: select the command so Ctrl+C copies it
+    const sel = window.getSelection(), range = document.createRange();
+    range.selectNodeContents(codeEl); sel.removeAllRanges(); sel.addRange(range);
+  }
+  btn.textContent = ok ? "Copied" : "Press Ctrl+C";
+  setTimeout(() => { btn.textContent = "Copy"; }, 1500);
 }
 
 async function addFiles(fileList) {

@@ -102,10 +102,18 @@ def lua_string(data):
 
 
 def sanitize_name(s):
-    s = re.sub(r"[^a-z0-9_-]+", "-", s.lower()).strip("-")
+    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9_-]+", "-", s.lower())).strip("-")
     if not s:
         raise RomError("could not derive a ROM name; pass --name")
     return s
+
+
+def default_name(stem):
+    """The file name without "(USA)", "(V1.1)", "[!]"-style tags (same as rom-converter.html)."""
+    try:
+        return sanitize_name(re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", stem))
+    except RomError:
+        return sanitize_name(stem)
 
 
 def lua_value(v):
@@ -137,7 +145,7 @@ def convert(src, name, out_dir):
     if not hdr["global_checksum_ok"]:
         warnings.append("global checksum mismatch (harmless; hardware ignores it)")
 
-    name = sanitize_name(name or src.stem)
+    name = sanitize_name(name) if name else default_name(src.stem)
     addon = addon_name(name)
     files = {f"{addon}{suffix}.toc": toc_text(name, hdr, interface, game_type)
              for suffix, interface, game_type in TOC_FLAVORS}
@@ -214,7 +222,7 @@ def lua_source(rom, file_name, name, hdr):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("roms", nargs="+", type=pathlib.Path)
-    ap.add_argument("--name", help="library name (only with a single ROM); default: file stem")
+    ap.add_argument("--name", help="library name (only with a single ROM); default: file name without (USA)/[!] tags")
     ap.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT)
     args = ap.parse_args()
     if args.name and len(args.roms) > 1:
