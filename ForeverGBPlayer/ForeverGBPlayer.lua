@@ -197,7 +197,8 @@ local function FindRom(name)
     return first and romLibrary[first]
 end
 
-local NO_ROMS = "no games added yet. Open 'ROM Converter.html' in the ForeverGBPlayer addon folder, "
+local NO_ROMS = "no games added yet. Open 'ROM Converter.html' in the ForeverGBPlayer addon folder "
+    .. "(or https://jblazing.github.io/ForeverGBPlayer/tools/rom-converter.html), "
     .. "convert a game, drag its folder into AddOns and restart WoW."
 
 -- Recomputes the cartridge checksums from the loaded Lua data.
@@ -351,7 +352,9 @@ patterns.play = {
 -- Battery saves: cartridge RAM persisted in SavedVariables (ForeverGBPlayerDB.saves),
 -- keyed by ROM SHA-1 so renaming a converted ROM keeps its save. WoW writes
 -- SavedVariables to disk on logout and /reload; we copy the RAM in on PLAYER_LOGOUT,
--- /fgb stop and when switching ROMs.
+-- /fgb stop and when switching ROMs. MBC3 games with a clock (Pokemon Gold/Silver/
+-- Crystal) also store the RTC (core.GetRTC) with the time it was saved at, so the
+-- in-game clock carries on counting while the game or WoW is closed.
 ------------------------------------------------------------------------------
 local function SaveDB()
     ForeverGBPlayerDB = ForeverGBPlayerDB or {}
@@ -364,6 +367,7 @@ local function FlushSave(core)
     if not (core and core.hasBattery and core.IsSaveDirty()) then return false end
     SaveDB()[core.rom.sha1] = {
         name = core.rom.name, title = core.rom.title, data = core.GetSaveRAM(), time = time(),
+        rtc = core.GetRTC(), -- nil for carts without a clock
     }
     core.ClearSaveDirty()
     return true
@@ -374,6 +378,10 @@ local function LoadSave(core)
     local s = SaveDB()[core.rom.sha1]
     if s and core.LoadSaveRAM(s.data) then
         Print("loaded battery save for %s (from %s)", core.rom.name, date("%Y-%m-%d %H:%M", s.time or 0))
+        -- A save from before RTC support (or a damaged one) leaves the clock at day 0.
+        if core.hasRTC and s.rtc ~= nil and not core.LoadRTC(s.rtc) then
+            Print("the clock in %s's save is unreadable - the in-game clock restarts from day 0", core.rom.name)
+        end
     elseif s then
         Print("battery save for %s is unreadable - starting fresh (old save kept until overwritten)", core.rom.name)
     else
@@ -659,16 +667,39 @@ combatWatcher:SetScript("OnEvent", function(_, event)
     end
 end)
 
+-- Window position, kept in ForeverGBPlayerDB.window as { point, relativePoint, x, y }
+-- (relative to UIParent) so the window opens where the player last left it.
+local function SavePosition()
+    local point, _, relPoint, x, y = root:GetPoint(1)
+    if not point then return end
+    ForeverGBPlayerDB = ForeverGBPlayerDB or {}
+    ForeverGBPlayerDB.window = { point, relPoint, x, y }
+end
+
+local function RestorePosition()
+    local pos = ForeverGBPlayerDB and ForeverGBPlayerDB.window
+    root:ClearAllPoints()
+    if type(pos) == "table" and type(pos[1]) == "string" and type(pos[2]) == "string"
+        and tonumber(pos[3]) and tonumber(pos[4]) then
+        root:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
+    else
+        root:SetPoint("CENTER")
+    end
+end
+
 local function BuildUI()
     root = CreateFrame("Frame", "ForeverGBPlayerFrame", UIParent)
-    root:SetPoint("CENTER")
+    RestorePosition()
     root:SetFrameStrata("HIGH")
     root:SetClampedToScreen(true)
     root:SetMovable(true)
     root:EnableMouse(true)
     root:RegisterForDrag("LeftButton")
     root:SetScript("OnDragStart", root.StartMoving)
-    root:SetScript("OnDragStop", root.StopMovingOrSizing)
+    root:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        SavePosition()
+    end)
     root:SetScript("OnMouseDown", function() SetInputFocus(true) end)
     root:Hide()
 
@@ -917,23 +948,29 @@ end
 -- Slash command
 ------------------------------------------------------------------------------
 local HELP = {
-    "/fgb            - show/hide and start/stop",
+    "/fgb play [rom] - play a ROM: click the screen for keyboard, Esc releases it",
+    "    keys: arrows/WASD d-pad, ] = A, [ = B, Enter = Start, Backspace = Select",
+    "/fgb roms       - list converted ROMs and verify their checksums",
+    "/fgb stop       - stop and hide (also saves)",
+    "/fgb            - show/hide the window",
+    "/fgb scale N    - N physical pixels per GB pixel (default 3)",
+    "/fgb sound on|off - turn sound on or off",
+    "/fgb link <name> - link cable with a guild or group member (needs FojjiCore Games); /fgb link = status, /fgb link off = unplug",
+    "/fgb help debug - developer and testing commands",
+}
+
+-- Developer/testing commands, left over from the rendering test; shown by /fgb help debug.
+local DEBUG_HELP = {
+    "/fgb bench      - run every renderer/pattern combo and print a table",
+    "/fgb report     - print the latest rolling stats",
     "/fgb atlas|pixel  - choose renderer",
     "/fgb static|sprites|scroll - choose test pattern",
     "/fgb force      - toggle redrawing every segment every frame (no dirty check)",
-    "/fgb scale N    - N physical pixels per GB pixel (default 3)",
-    "/fgb bench      - run every renderer/pattern combo and print a table",
-    "/fgb report     - print the latest rolling stats",
-    "/fgb roms       - list converted ROMs and verify their checksums",
     "/fgb logo [rom] - draw the ROM header's Nintendo logo",
     "/fgb tiles [rom] [hexoffset] - view ROM bytes as 2bpp tiles (one screen = 0x1680 bytes)",
     "/fgb cpu [rom]  - run the CPU core on a ROM; prints serial output (test results) + cost",
-    "/fgb play [rom] - play a ROM: click the screen for keyboard, Esc releases it",
-    "    keys: arrows/WASD d-pad, ] = A, [ = B, Enter = Start, Backspace = Select",
     "/fgb keys       - toggle key debug (prints every Game Boy button press/release)",
-    "/fgb sound [on|off|fade ms|mode envelope|steps|channels 1234] - sound; prints sounds started/second",
-    "/fgb link <name> - link cable with a guild or group member (needs FojjiCore Games); /fgb link = status, /fgb link off = unplug",
-    "/fgb stop       - stop and hide",
+    "/fgb sound [fade ms|mode envelope|steps|channels 1234] - sound tuning; prints sounds started/second",
 }
 
 -- Internals exposed for debugging and the offline test harness (not part of the API).
@@ -957,7 +994,7 @@ SlashCmdList.FOREVERGB = function(msg)
     if cmd == "" then
         if running then Stop() else Start() end
     elseif cmd == "help" then
-        for _, line in ipairs(HELP) do print(line) end
+        for _, line in ipairs(arg:lower() == "debug" and DEBUG_HELP or HELP) do print(line) end
     elseif cmd == "stop" then
         StopCpu("stopped")
         Stop()
@@ -1005,6 +1042,7 @@ SlashCmdList.FOREVERGB = function(msg)
         if FlushSave() then Print("saved %s", play.core.rom.name) end
         SetInputFocus(false) -- releases buttons on the previous core
         SoundStopAll()
+        if core.hasRTC then core.SetClock(function() return time() end) end -- the PC's clock
         LoadSave(core)
         if play.core and ForeverGBPlayer.Link then
             play.core = nil

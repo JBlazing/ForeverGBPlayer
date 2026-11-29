@@ -11,6 +11,8 @@ saves between sessions.
 - **Game Boy and Game Boy Color.** Colour games show in colour, and original Game Boy games keep the classic green screen.
 - **Your saves are kept.** Games that save on the cartridge, like most RPGs, remember your progress
   after `/reload`, logging out, or closing the game.
+  Games with a built-in clock, like Pokémon Gold, Silver and Crystal, keep time with your PC's clock,
+  even while the game is closed.
 - **Sound.** Music and sound effects are played back as closely as World of Warcraft allows. You
   can turn them off.
 - **Plays at the real speed**, even on a high frame rate monitor.
@@ -110,7 +112,6 @@ Game Boy **Advance** games (`.gba`) are a different console and won't work.
 
 - **Most games work.** These won't work fully:
   - A few early cartridge types won't start. The converter warns you.
-  - Games with a built-in clock, such as Pokémon Gold, Silver and Crystal, may run, but their in-game clock won't work.
   - The link cable (`/fgb link <name>`) is slow, about 3 bytes a second, so trading and turn-based link
     features work but real-time two-player modes don't. It needs FojjiCore Games.
   - A few games use unusual graphics tricks and may show small glitches.

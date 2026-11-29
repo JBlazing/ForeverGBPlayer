@@ -2,7 +2,7 @@
 # Full emulator test suite (Python + real Lua 5.1 via lupa). Needs: pip install -r tools/requirements.txt
 #   1. core/Core.lua is up to date with src/Core.template.lua + tools/gen_core.py
 #   2. Blargg cpu_instrs (12 ROMs), dmg-acid2 + cgb-acid2 pixel-exact, CGB/save/joypad
-#      test ROMs, Blargg dmg_sound (known wave-timing failures allowed), addon harness.
+#      test ROMs, MBC3 clock, Blargg dmg_sound (known wave-timing failures allowed), addon harness.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PY="${PYTHON:-python3}"
@@ -30,6 +30,9 @@ echo "== PPU: dmg-acid2 / cgb-acid2 =="
 
 echo "== CGB double speed / DMA / WRAM banks / battery saves =="
 "$PY" tools/test_cgb.py
+
+echo "== MBC3 real-time clock =="
+"$PY" tools/test_rtc.py
 
 echo "== Joypad =="
 "$PY" tools/test_joypad.py

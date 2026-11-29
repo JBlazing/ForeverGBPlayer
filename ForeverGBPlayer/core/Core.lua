@@ -28,6 +28,13 @@
 --
 -- Battery saves: core.hasBattery, GetSaveRAM() -> hex string, LoadSaveRAM(hex).
 --
+-- MBC3 real-time clock (cart types 0x0F/0x10, core.hasRTC): seconds/minutes/hours/day
+-- counter, halt and day-carry flags, and the 0->1 latch at 0x6000. It follows a wall
+-- clock (os.time or WoW's time(); core.SetClock(fn) swaps it), so like a real cartridge
+-- it keeps counting while the game is closed. Counters are brought up to date lazily
+-- (on latch, register write and save), never per frame. GetRTC() -> table and
+-- LoadRTC(t) persist it next to the save RAM; register writes mark the save dirty.
+--
 -- Link cable: with no cable (the default) an internal-clock transfer finishes at once and
 -- reads 0xFF. core.SetSerialPort(port) plugs a cable in: port.Master(byte) is called when
 -- this Game Boy starts a transfer on its own clock, and the core then stops running
@@ -41,7 +48,7 @@
 --
 -- Not modelled yet: DMG-game colourisation on CGB, variable mode-3 length /
 -- mid-line register changes, VRAM/OAM access blocking, sub-instruction memory timing,
--- MBC2, MBC3 RTC, HDMA/GDMA CPU stall time.
+-- MBC2, RTC sub-second precision, HDMA/GDMA CPU stall time.
 
 GBCore = GBCore or {}
 
@@ -73,6 +80,11 @@ local APU_MASK = {
 local APU_BASE = { 0xFF10, 0xFF15, 0xFF1A, 0xFF1F } -- first register of channels 1-4
 local WAVE_VOL = { [0] = 0, 15, 8, 4 } -- NR32 output level -> 0..15 equivalent
 local floor = math.floor
+
+local RTC_CARTS = { [0x0F] = true, [0x10] = true }
+
+-- Default RTC time source: seconds since the epoch. Lua 5.1 has os.time; WoW has time().
+local DefaultClock = (os and os.time) or time or function() return 0 end
 
 local MBC_TYPES = {
     [0x00] = "none", [0x08] = "none", [0x09] = "none",
@@ -241,6 +253,15 @@ function GBCore.New(rom)
     local bankLo, bankHi, mbc1Mode = 1, 0, 0
     local saveDirty = false
 
+    -- MBC3 RTC. Live counters (rtcS/M/H, rtcD = 9-bit day, halt + day-carry flags) and the
+    -- latched copy the game reads. rtcLast = clock time the live counters are current
+    -- at; rtcFrac = part-second carried over. rtcReg = selected register 0x08-0x0C.
+    local hasRTC = RTC_CARTS[rom.cartType] == true
+    local clock = DefaultClock
+    local rtcS, rtcM, rtcH, rtcD, rtcHalt, rtcCarry = 0, 0, 0, 0, false, false
+    local rtcLatched = { [8] = 0, [9] = 0, [10] = 0, [11] = 0, [12] = 0 } -- 0x08-0x0C as the game reads them
+    local rtcLast, rtcFrac, rtcReg, latchPrev = clock(), 0, nil, 0xFF
+
     local rd, wr -- forward declarations
 
     --------------------------------------------------------------------------
@@ -317,13 +338,87 @@ function GBCore.New(rom)
         else mem[a] = v end
     end
 
+    -- One RTC second. A counter set past its range (e.g. seconds = 61) counts on to
+    -- its bit width and wraps to 0 without carrying, as the hardware does.
+    local function RtcTick()
+        if rtcS ~= 59 then rtcS = (rtcS + 1) % 64 return end
+        rtcS = 0
+        if rtcM ~= 59 then rtcM = (rtcM + 1) % 64 return end
+        rtcM = 0
+        if rtcH ~= 23 then rtcH = (rtcH + 1) % 32 return end
+        rtcH = 0
+        rtcD = rtcD + 1
+        if rtcD == 512 then rtcD, rtcCarry = 0, true end
+    end
+
+    local function RtcAdvance(n)
+        -- Out-of-range values: step until they wrap (at most ~8 hours of single steps).
+        while n > 0 and (rtcS >= 60 or rtcM >= 60 or rtcH >= 24) do
+            RtcTick()
+            n = n - 1
+        end
+        if n <= 0 then return end
+        local t = rtcS + rtcM * 60 + rtcH * 3600 + n
+        local days = floor(t / 86400)
+        t = t - days * 86400
+        rtcH = floor(t / 3600)
+        t = t - rtcH * 3600
+        rtcM = floor(t / 60)
+        rtcS = t - rtcM * 60
+        rtcD = rtcD + days
+        if rtcD >= 512 then rtcD, rtcCarry = rtcD % 512, true end
+    end
+
+    -- Brings the live counters up to the clock's current time.
+    local function RtcSync()
+        local now = clock()
+        local dt = now - rtcLast + rtcFrac
+        rtcLast = now
+        if rtcHalt or dt < 0 then -- halted, or the clock went backwards: no time passes
+            rtcFrac = 0
+            return
+        end
+        local whole = floor(dt)
+        rtcFrac = dt - whole
+        if whole > 0 then RtcAdvance(whole) end
+    end
+
+    local function RtcLatch()
+        RtcSync()
+        rtcLatched[8], rtcLatched[9], rtcLatched[10] = rtcS, rtcM, rtcH
+        rtcLatched[11] = rtcD % 256
+        rtcLatched[12] = (rtcD >= 256 and 1 or 0) + (rtcHalt and 0x40 or 0) + (rtcCarry and 0x80 or 0)
+    end
+    if hasRTC then RtcLatch() end
+
+    local function RtcWrite(v)
+        RtcSync()
+        if rtcReg == 8 then rtcS, rtcFrac = v % 64, 0 -- writing seconds restarts the second
+        elseif rtcReg == 9 then rtcM = v % 64
+        elseif rtcReg == 10 then rtcH = v % 32
+        elseif rtcReg == 11 then rtcD = rtcD - rtcD % 256 + v
+        elseif rtcReg == 12 then
+            rtcD = rtcD % 256 + (v % 2) * 256
+            rtcHalt = v % 128 >= 64
+            rtcCarry = v >= 128
+        else return end
+        saveDirty = true
+    end
+
     local function extRead(a)
-        if not ramEnabled or rtcSelected or ramSize == 0 then return 0xFF end
+        if not ramEnabled then return 0xFF end
+        if rtcSelected then return rtcReg and rtcLatched[rtcReg] or 0xFF end
+        if ramSize == 0 then return 0xFF end
         return extram[(ramBank * 0x2000 + a - 0xA000) % ramSize] or 0xFF
     end
 
     local function extWrite(a, v)
-        if not ramEnabled or rtcSelected or ramSize == 0 then return end
+        if not ramEnabled then return end
+        if rtcSelected then
+            if rtcReg then RtcWrite(v) end
+            return
+        end
+        if ramSize == 0 then return end
         local i = (ramBank * 0x2000 + a - 0xA000) % ramSize
         if extram[i] ~= v then
             extram[i] = v
@@ -354,8 +449,16 @@ function GBCore.New(rom)
                 if b == 0 then b = 1 end
                 romN = banks[b % numBanks]
             elseif a < 0x6000 then
-                if v < 4 then ramBank, rtcSelected = v, false else rtcSelected = true end
-            end -- 0x6000-0x7FFF: RTC latch, not modelled
+                if v < 4 then
+                    ramBank, rtcSelected = v, false
+                else
+                    rtcSelected = true
+                    rtcReg = (hasRTC and v >= 8 and v <= 12) and v or nil
+                end
+            elseif hasRTC then -- 0x6000-0x7FFF: writing 0 then 1 latches the clock
+                if latchPrev == 0 and v == 1 then RtcLatch() end
+                latchPrev = v
+            end
         else -- mbc5
             if a < 0x3000 then bankLo = v
             elseif a < 0x4000 then bankHi = v % 2
@@ -1677,8 +1780,8 @@ function GBCore.New(rom)
     -- Public API
     --------------------------------------------------------------------------
     local core = {
-        rom = rom, mbc = mbcType, cgb = cgb,
-        hasBattery = BATTERY_CARTS[rom.cartType] == true and ramSize > 0,
+        rom = rom, mbc = mbcType, cgb = cgb, hasRTC = hasRTC,
+        hasBattery = BATTERY_CARTS[rom.cartType] == true and (ramSize > 0 or hasRTC),
     }
 
     local function Run()
@@ -1803,6 +1906,48 @@ function GBCore.New(rom)
         end
         saveDirty = false
         return true
+    end
+
+    -- RTC state for SavedVariables: live + latched counters and the clock time they're
+    -- current at, so the clock catches up on the time the game was closed. nil if no RTC.
+    function core.GetRTC()
+        if not hasRTC then return nil end
+        RtcSync()
+        local l = rtcLatched
+        return {
+            s = rtcS, m = rtcM, h = rtcH, d = rtcD, halt = rtcHalt, carry = rtcCarry,
+            latched = { l[8], l[9], l[10], l[11], l[12] }, time = rtcLast,
+        }
+    end
+
+    local function IsInt(x, max)
+        return type(x) == "number" and x >= 0 and x <= max and x == floor(x)
+    end
+
+    function core.LoadRTC(t)
+        if not hasRTC or type(t) ~= "table" or type(t.latched) ~= "table" or type(t.time) ~= "number"
+            or not (IsInt(t.s, 63) and IsInt(t.m, 63) and IsInt(t.h, 31) and IsInt(t.d, 511)) then
+            return false
+        end
+        local l = t.latched
+        if not (IsInt(l[1], 63) and IsInt(l[2], 63) and IsInt(l[3], 31) and IsInt(l[4], 255)
+            and IsInt(l[5], 255)) then
+            return false
+        end
+        rtcS, rtcM, rtcH, rtcD = t.s, t.m, t.h, t.d
+        rtcHalt, rtcCarry = t.halt == true, t.carry == true
+        rtcLatched[8], rtcLatched[9], rtcLatched[10], rtcLatched[11], rtcLatched[12] =
+            l[1], l[2], l[3], l[4], l[5]
+        rtcLast, rtcFrac = t.time, 0
+        return true
+    end
+
+    -- Swaps the RTC's time source (fn() -> seconds, may be fractional). Time already
+    -- counted is kept; the new clock starts counting from now.
+    function core.SetClock(fn)
+        if hasRTC then RtcSync() end
+        clock = fn or DefaultClock
+        rtcLast = clock()
     end
 
     function core.IsSaveDirty() return saveDirty end

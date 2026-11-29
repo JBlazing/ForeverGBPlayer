@@ -23,7 +23,7 @@ Both only touch regions that changed since the last frame (`/fgb force` disables
 3. In game: `/fgb bench`, then stand still in a quiet area for ~40 s. Then
    `/fgb bench` again in a busy area (e.g. a capital city) for comparison.
 
-Other commands: `/fgb help`.
+Other commands: `/fgb help`; developer and testing commands: `/fgb help debug`.
 
 ## What to look at
 
@@ -96,10 +96,12 @@ Status:
   It matches `cgb-acid2` pixel for pixel. Colour games draw through the `pixel` renderer.
 - **Battery saves:** cartridge RAM is stored in `ForeverGBPlayerDB` (SavedVariables), keyed by ROM SHA-1.
   It's written on logout, `/reload`, `/fgb stop` or a ROM switch, and loaded on `/fgb play`.
+- **Real-time clock (MBC3):** Pokémon Gold, Silver and Crystal's clock follows the PC's clock and is saved with
+  the game, so time keeps passing while the game or WoW is closed.
 - **Speed** (plain Lua 5.1 on a desktop PC): about 1–2 ms per Game Boy frame, including the PPU.
   Double-speed Color games use about twice the CPU time.
 - **Link cable:** see *Link cable* below.
-- **Not done yet:** audio, colouring of original Game Boy games on Color hardware, MBC2, RTC, mid-scanline effects
+- **Not done yet:** audio, colouring of original Game Boy games on Color hardware, MBC2, mid-scanline effects
   and per-memory-access timing.
 
 ```

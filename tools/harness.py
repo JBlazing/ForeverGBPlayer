@@ -31,10 +31,20 @@ local function noop() end
 
 local Region = {}
 Region.__index = Region
-for _, m in ipairs({ "SetSize", "SetPoint", "SetAllPoints", "ClearAllPoints", "SetText",
+for _, m in ipairs({ "SetSize", "SetAllPoints", "SetText",
     "SetJustifyH", "SetFrameStrata", "SetClampedToScreen", "SetMovable", "EnableMouse",
     "RegisterForDrag", "StartMoving", "StopMovingOrSizing", "RegisterEvent" }) do
     Region[m] = noop
+end
+-- Anchors are recorded so GetPoint returns them. Like WoW, SetPoint(point) alone means
+-- the same point of the parent at 0, 0.
+function Region:SetPoint(point, rel, relPoint, x, y)
+    if rel == nil then rel, relPoint, x, y = UIParent, point, 0, 0 end
+    self._point = { point, rel, relPoint, x, y }
+end
+function Region:ClearAllPoints() self._point = nil end
+function Region:GetPoint(i)
+    if self._point then return unpack(self._point) end
 end
 function Region:RegisterForClicks(...) self._clicks = { ... } end
 MOCK_COMBAT = false
@@ -410,6 +420,107 @@ def test_saves(lua, slash):
     print("save test: PASS")
 
 
+def test_rtc_save(lua, slash):
+    """MBC3 clock: the game sets it, logout stores it, and the next session sees the time
+    that passed while WoW was closed (time() is moved forward to fake a 3-day logout)."""
+    g = lua.globals()
+    ok, err = lua.eval("""function()
+        local b0 = string.rep("\\0", 0x100) .. "\\24\\254" .. string.rep("\\0", 0x4000 - 0x102) -- 0x100: JR -2
+        local ok, err = ForeverGBPlayer.RegisterRom({ name = "rtc-test", title = "RTC TEST", size = 0x8000,
+            sha1 = "rtc-test-sha1", cartType = 0x10, cartName = "MBC3+TIMER+RAM+BATTERY", cgbFlag = 0,
+            cgb = false, ramSize = 0x2000, numBanks = 2,
+            banks = { [0] = b0, [1] = string.rep("\\0", 0x4000) } }, "harness")
+        return ok, err
+    end""")()
+    if not ok:
+        sys.exit(f"rtc save test: RegisterRom refused the test ROM: {err}")
+    real_time = g.time
+    offset = [0]
+    g.time = lambda: real_time() + offset[0]
+    failures = []
+
+    def check(label, cond):
+        print(f"  {'ok  ' if cond else 'FAIL'} {label}")
+        if not cond:
+            failures.append(label)
+
+    def regs(core):
+        core.Write(0x6000, 0)
+        core.Write(0x6000, 1)
+        out = []
+        for r in (0x0B, 0x0A, 0x09):  # day (low), hours, minutes
+            core.Write(0x4000, r)
+            out.append(core.Read(0xA000))
+        return tuple(out)
+
+    try:
+        slash("play rtc-test")
+        core = g.ForeverGBPlayer.play.core
+        check("the RTC cart is battery-backed", bool(core.hasRTC) and bool(core.hasBattery))
+        core.Write(0x0000, 0x0A)
+        for r, v in ((0x0B, 5), (0x0A, 10), (0x09, 20), (0x08, 0)):  # the game sets day 5 10:20:00
+            core.Write(0x4000, r)
+            core.Write(0xA000, v)
+        g.MOCK_TICK(1 / 60)
+        slash("stop")
+        saved = g.ForeverGBPlayerDB.saves["rtc-test-sha1"]
+        check("stop stores the clock with the save", saved is not None and saved.rtc is not None)
+        offset[0] = 3 * 86400 + 2 * 3600  # logged out for 3 days and 2 hours
+        slash("play rtc-test")
+        core = g.ForeverGBPlayer.play.core
+        core.Write(0x0000, 0x0A)
+        day, hours, minutes = regs(core)
+        check(f"next session: day 8 12:20 (got day {day} {hours:02d}:{minutes:02d})",
+              (day, hours) == (8, 12) and minutes in (20, 21))
+        slash("stop")
+    finally:
+        g.time = real_time
+    if failures:
+        sys.exit(f"rtc save test failed: {failures}")
+    print("rtc save test: PASS")
+
+
+def test_window_position():
+    """The window opens where it was last dragged to (ForeverGBPlayerDB.window), next session too."""
+    failures = []
+
+    def check(label, cond):
+        print(f"  {'ok  ' if cond else 'FAIL'} {label}")
+        if not cond:
+            failures.append(label)
+
+    def session(db_lua):
+        """A fresh WoW session: SavedVariables are set before the addon's files run."""
+        lua = lua51.LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(MOCK)
+        g = lua.globals()
+        if db_lua:
+            lua.execute("ForeverGBPlayerDB = " + db_lua)
+        for path in (CORE, ADDON, LINK):
+            lua.eval("loadstring")(path.read_text(encoding="utf-8"), "@" + path.name)("ForeverGBPlayer")
+        g.SlashCmdList.FOREVERGB("")  # opens the window, which builds the UI
+        frame = g.ForeverGBPlayerFrame
+        return g, frame, (lambda: frame.GetPoint(frame, 1))
+
+    g, frame, point = session(None)
+    check("no saved position: opens centred", point()[0] == "CENTER")
+    frame.SetPoint(frame, "TOPLEFT", g.UIParent, "TOPLEFT", 120, -80)  # where a drag left it
+    frame._scripts.OnDragStop(frame)
+    win = g.ForeverGBPlayerDB.window
+    check("drag stop stores the position",
+          win is not None and tuple(win[i] for i in range(1, 5)) == ("TOPLEFT", "TOPLEFT", 120, -80))
+
+    g, frame, point = session("{ window = { 'TOPLEFT', 'TOPLEFT', 120, -80 } }")
+    p = point()
+    check("next session restores it", (p[0], p[2], p[3], p[4]) == ("TOPLEFT", "TOPLEFT", 120, -80))
+
+    g, frame, point = session("{ window = { 'BOGUS' } }")
+    check("a damaged saved position falls back to the centre", point()[0] == "CENTER")
+    if failures:
+        sys.exit(f"window position test failed: {failures}")
+    print("window position test: PASS")
+
+
 def test_input(lua, slash):
     """Keyboard -> SetButton via the real OnKeyDown/OnKeyUp handlers, on the joypad test
     ROM, plus frame pacing (144 WoW fps must still give ~60 GB frames per second)."""
@@ -588,6 +699,8 @@ def main():
     test_input(lua, slash)
     test_color_play(lua, slash)
     test_saves(lua, slash)
+    test_rtc_save(lua, slash)
+    test_window_position()
     calls = lua.globals().MOCK_CALLS
     print(f"mock totals: CreateTexture={calls.CreateTexture} "
           f"SetTexCoord={calls.SetTexCoord} SetColorTexture={calls.SetColorTexture}")
