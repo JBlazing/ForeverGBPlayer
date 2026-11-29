@@ -20,7 +20,7 @@ These all pass offline tests (`ci/test.sh`) but nobody has seen them in WoW yet.
 - [ ] **`[` / `]` as A / B.** Check WoW accepts them as override-binding keys. `/fgb keys` shows each press it receives.
 - [ ] **The AddOns-list icon and ROM pack loading** after a full client restart on a fresh install from CurseForge.
 - [ ] **Link cable** (`/fgb link <name>`, `Link.lua`). Tested offline with two emulators (`tools/test_link.py`) and
-      through the real FojjiCore Games Duel/Comm code under Poker's WoW mock, not in game. Try a Pokémon trade
+      only; the invite/accept/whisper layer (now self-contained, no FojjiCore) is untested. Try a Pokémon trade
       between two players: check real whisper latency, how long a trade takes at ~3 bytes a second, and whether
       the game's own timeouts ever fire. Also check that the partner gets the "unplugged" message on logout/`/reload`.
 
@@ -35,15 +35,15 @@ These all pass offline tests (`ci/test.sh`) but nobody has seen them in WoW yet.
 - [ ] **The window can only be resized with `/fgb scale`.** Allow resizing by dragging. (Its position is now saved
       in `ForeverGBPlayerDB.window`.)
 - [ ] **Keys are fixed.** Add a way to rebind them, and show the controls in the window.
-- [ ] **Link cable is slow: about 3 bytes a second each way.** Each byte is one whisper, and FojjiCore Games'
-      Comm queue sends one message every 0.35 s (that gap is shared with every FojjiCore game). Both emulators pause
+- [ ] **Link cable is slow: a few bytes a second each way.** Each byte is one whisper; `Link.lua` queues one
+      every 0.1 s, but WoW's own addon-message throttle may slow it further (untested). Both emulators pause
       while they wait, so trades and turn-based battles work but take minutes. Real-time two-player modes that swap a
       byte every frame aren't playable. Ideas:
       - batch several bytes per message where the game allows it (for example, a listening side could send its next
         bytes ahead when the game has already prepared them);
-      - ask for a shorter gap in Comm for link traffic only, if FojjiCore will allow it.
+      - measure WoW's real addon-message throttle and tune `GAP` in `Link.lua` to it.
 - [ ] **Link cable has no buttons.** It's only `/fgb link <name>` / `/fgb link off`. Add a Link button to the
-      window (and maybe a tile in the FojjiCore games menu via `Games.Register`). A link doesn't survive `/reload`
+      window. A link doesn't survive `/reload`
       either; the player has to link again.
 - [ ] **Sound volume** is only on/off, and plays on the Master channel. Add a volume level, or a choice of
       WoW sound channel.

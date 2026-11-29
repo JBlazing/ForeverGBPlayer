@@ -182,18 +182,18 @@ Tagged versions are tested, packaged and uploaded to CurseForge by the GitLab pi
 
 ## Link cable
 
-`/fgb link <name>` plugs a link cable into another player's emulator. It goes over the same channel
-as the FojjiCore multiplayer games (Poker, Chess and the rest): FojjiCore Games' `Games.Duel` sends the
-challenge, the other player gets FojjiCore's usual accept toast, and each serial byte is a Duel extra
-message (`D:Send`), so it rides FojjiCore's Comm whisper queue and only reaches guild and group members.
-FojjiCore and FojjiCore Games 4.0.52 or newer are optional dependencies; without them `/fgb link` says
-so and everything else works as before. `/fgb link` shows the status and byte counts, and `/fgb link off`
-unplugs. Logging out or `/reload` unplugs too, and the other player is told.
+`/fgb link <name>` (or the window's **Link** button, which opens a picker with **Recent**, **Friends** and
+**Guild** tabs of online players plus **Type a name...**, and turns into **Unplug** while linked) plugs a
+link cable into another player's emulator. Recent partners are kept in `ForeverGBPlayerDB.linkRecent`. It needs no other addon: the
+invite, the accept popup and every serial byte are addon whispers on ForeverGBPlayer's own `FGBLink`
+prefix, sent through a small queue in `Link.lua` (one message every 0.1 s, retried when the client
+throttles). The other player gets an Accept/Decline popup, or can type `/fgb link <your name>` to
+accept. `/fgb link` shows the status and byte counts, and `/fgb link off` declines, cancels or unplugs.
+Logging out or `/reload` unplugs too, and the other player is told.
 
 Whispers take hundreds of milliseconds where a real cable takes one, so the two emulators don't run in
 lockstep. A Game Boy that starts a transfer on its own clock pauses until the other side's byte comes
 back, so its game time stands still and the game's timeouts don't fire. The listening side pauses too
-during a burst of bytes. Comm sends one message every 0.35 s, so it moves about 3 bytes a second each
-way. That's enough for features that swap a few hundred bytes (trades, turn-based battles), slowly. Games
+during a burst of bytes. Each byte is one whisper, so it moves a few bytes a second each way. That's enough for features that swap a few hundred bytes (trades, turn-based battles), slowly. Games
 that swap a byte every frame (real-time two-player modes) can't keep up. Details are at the top of
 `ForeverGBPlayer/Link.lua`.

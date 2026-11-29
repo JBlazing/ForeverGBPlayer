@@ -704,7 +704,64 @@ local function InputButtonName(btn)
 end
 
 local linkShown -- the link status the title shows now
+local linkButton -- the window's Link / Unplug button
+
+-- The Link button's popup: type a character name, Enter or "Link" plugs the cable in.
+local lastLinkName = ""
+local function LinkTo(name)
+    name = (name or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if name == "" or name:find("%s") then return Print("type a character name to link with.") end
+    lastLinkName = name
+    SlashCmdList.FOREVERGB("link " .. name)
+end
+local function PopupEditBox(popup) return popup.editBox or popup.EditBox end
+if StaticPopupDialogs then
+    StaticPopupDialogs["FGB_LINK_NAME"] = {
+        text = "Link cable: which character should your Game Boy link with?\n(They need Forever GB Player too.)",
+        button1 = "Link",
+        button2 = CANCEL or "Cancel",
+        hasEditBox = true,
+        maxLetters = 48,
+        OnShow = function(self)
+            local eb = PopupEditBox(self)
+            if eb then
+                eb:SetText(lastLinkName)
+                eb:HighlightText()
+                eb:SetFocus()
+            end
+        end,
+        OnAccept = function(self)
+            local eb = PopupEditBox(self)
+            LinkTo(eb and eb:GetText())
+        end,
+        EditBoxOnEnterPressed = function(self)
+            local popup = self:GetParent()
+            LinkTo(self:GetText())
+            popup:Hide()
+        end,
+        EditBoxOnEscapePressed = function(self) self:GetParent():Hide() end,
+        timeout = 0,
+        whileDead = true,
+        hideOnEscape = true,
+        preferredIndex = 3,
+    }
+end
+
+local function LinkButtonClick()
+    local link = ForeverGBPlayer.Link
+    if not (link and link.available) then
+        return SlashCmdList.FOREVERGB("link") -- prints why it isn't available
+    end
+    if link.Status() then return SlashCmdList.FOREVERGB("link off") end
+    if link.TogglePicker then return link.TogglePicker() end -- Recent / Friends / Guild
+    if StaticPopup_Show then StaticPopup_Show("FGB_LINK_NAME") end
+end
+
 local function UpdateTitle()
+    if linkButton then
+        local link = ForeverGBPlayer.Link
+        linkButton:SetText(link and link.Status() and "Unplug" or "Link")
+    end
     if not titleText then return end
     if state.pattern == "play" and play.core then
         local link = ForeverGBPlayer.Link
@@ -807,6 +864,13 @@ local function BuildUI()
     local close = CreateFrame("Button", nil, root, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", root, "TOPRIGHT", 2, 2)
     close:SetScript("OnClick", function() SlashCmdList.FOREVERGB("stop") end)
+
+    -- Link cable: asks for a character name (or unplugs when linked).
+    linkButton = CreateFrame("Button", nil, root, "UIPanelButtonTemplate")
+    linkButton:SetSize(64, 20)
+    linkButton:SetPoint("TOPRIGHT", root, "TOPRIGHT", -28, -3)
+    linkButton:SetText("Link")
+    linkButton:SetScript("OnClick", LinkButtonClick)
 
     screen = CreateFrame("Frame", nil, root)
     screen:SetSize(W, H)
@@ -1177,7 +1241,7 @@ local HELP = {
     "/fgb            - show/hide the window",
     "/fgb scale N    - N physical pixels per GB pixel (default 3)",
     "/fgb sound on|off - turn sound on or off",
-    "/fgb link <name> - link cable with a guild or group member (needs FojjiCore Games); /fgb link = status, /fgb link off = unplug",
+    "/fgb link <name> - link cable with another player (they need ForeverGBPlayer too); /fgb link = status, /fgb link off = unplug",
     "/fgb help debug - developer and testing commands",
 }
 

@@ -19,7 +19,7 @@ from lupa import lua51
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADDON = ROOT / "ForeverGBPlayer" / "ForeverGBPlayer.lua"
-LINK = ROOT / "ForeverGBPlayer" / "Link.lua"  # without FojjiCore: the link cable stays off
+LINK = ROOT / "ForeverGBPlayer" / "Link.lua"  # no C_ChatInfo in the mock: the link cable stays off
 CORE = ROOT / "ForeverGBPlayer" / "core" / "Core.lua"
 ATLAS = ROOT / "ForeverGBPlayer" / "media" / "atlas4.tga"
 

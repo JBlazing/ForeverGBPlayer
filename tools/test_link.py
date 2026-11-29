@@ -1,5 +1,5 @@
 """Link cable test: two emulators, each with its own Link.lua port, swap 16 bytes through a
-simulated whisper channel (latency, FojjiCore Comm's one-message-per-0.35 s queue, lost
+simulated whisper channel (latency, a conservative one-message-per-0.35 s queue, lost
 messages). Checks every byte arrives, in order, on both sides.
 
 The test ROM (built here, in memory) waits until $C100 is set, then sends 16 bytes counting
@@ -21,7 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 LINK = ROOT / "ForeverGBPlayer" / "Link.lua"
 COUNT = 16
 FRAME = 70224 / 4194304
-COMM_GAP = 0.35  # FojjiCore Games Base/Comm.lua: one queued message per 0.35 s
+COMM_GAP = 0.35  # slower than Link.lua's 0.1 s queue gap, in case WoW throttles
 
 
 def build_rom():
