@@ -86,7 +86,7 @@ Press **Esc** whenever you need to move or type in chat. Entering combat gives y
 | Command | What it does |
 | --- | --- |
 | `/fgb play tetris` | Start a game. Use the name the converter showed you. |
-| `/fgb roms` | List the games you've added. |
+| `/fgb roms` | Open a list of the games you've added; click one to play it. |
 | `/fgb stop` | Close the game. It also saves your progress. The window's **X** does the same. |
 | `/fgb link Name` | Plug a link cable into a guild or group member's game. Both of you need FojjiCore Games. `/fgb link off` unplugs. |
 | `/fgb sound off` | Turn the sound off. Use `/fgb sound on` to turn it back on. |

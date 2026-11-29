@@ -373,6 +373,17 @@ local function FlushSave(core)
     return true
 end
 
+local function RtcText(r) -- RTC table (core.GetRTC / a save) -> "day 3 14:05:09"
+    return format("day %d %02d:%02d:%02d%s", r.d, r.h, r.m, r.s, r.halt and " (stopped)" or "")
+end
+
+local function DurationText(secs)
+    secs = floor(secs)
+    if secs < 0 then return format("%ds in the future (PC clock went back?)", -secs) end
+    return format("%dd %02d:%02d:%02d", floor(secs / 86400), floor(secs % 86400 / 3600),
+        floor(secs % 3600 / 60), secs % 60)
+end
+
 local function LoadSave(core)
     if not core.hasBattery then return end
     local s = SaveDB()[core.rom.sha1]
@@ -381,6 +392,12 @@ local function LoadSave(core)
         -- A save from before RTC support (or a damaged one) leaves the clock at day 0.
         if core.hasRTC and s.rtc ~= nil and not core.LoadRTC(s.rtc) then
             Print("the clock in %s's save is unreadable - the in-game clock restarts from day 0", core.rom.name)
+        elseif core.hasRTC and type(s.rtc) == "table" then
+            local r = core.GetRTC() -- caught up to now
+            Print("cartridge clock: %s when saved, %s away -> now %s",
+                RtcText(s.rtc), DurationText(time() - s.rtc.time), RtcText(r))
+        elseif core.hasRTC then
+            Print("this save has no cartridge clock yet (made before clock support) - it starts from day 0")
         end
     elseif s then
         Print("battery save for %s is unreadable - starting fresh (old save kept until overwritten)", core.rom.name)
@@ -506,6 +523,8 @@ local function GetC15()
     return C15_R, C15_G, C15_B
 end
 
+-- Debug/benchmark only: on WoW Forever its 23,040 textures stop the client drawing the
+-- whole UI (also when split over several frames). Colour games use the runs renderer.
 local function CreatePixelRenderer(parent)
     local holder = CreateFrame("Frame", nil, parent)
     holder:SetAllPoints(parent)
@@ -543,7 +562,80 @@ local function CreatePixelRenderer(parent)
     return r
 end
 
-local RENDERER_CTORS = { atlas = CreateAtlasRenderer, pixel = CreatePixelRenderer }
+-- Colour renderer: one texture per horizontal run of equal colour in each row, stretched
+-- to the run's width, instead of one texture per pixel. Game screens are mostly flat
+-- areas, so a typical frame needs a few thousand textures rather than 23,040. Textures
+-- are created as a row first needs them and reused; only rows that changed are redone.
+local function CreateRunsRenderer(parent)
+    local holder = CreateFrame("Frame", nil, parent)
+    holder:SetAllPoints(parent)
+    holder:Hide()
+    local rows, prev = {}, {}
+    for y = 0, H - 1 do rows[y] = { n = 0 } end
+
+    local r = { name = "runs", frame = holder, textures = 0, rows = rows }
+    function r.Invalidate()
+        for i = 1, NPIX do prev[i] = -1 end
+        for y = 0, H - 1 do
+            local row = rows[y]
+            for k = 1, #row do row[k]._rv = nil end -- shades and RGB555 values overlap
+        end
+    end
+    -- fb: 1-based 160x144 array of shades 0..3, or RGB555 colours when color is true.
+    function r.Render(fb, force, color)
+        local R, G, B = PAL_R, PAL_G, PAL_B
+        if color then R, G, B = GetC15() end
+        local calls = 0
+        for y = 0, H - 1 do
+            local base = y * W
+            local dirty = force
+            if not dirty then
+                for i = base + 1, base + W do
+                    if prev[i] ~= fb[i] then dirty = true break end
+                end
+            end
+            if dirty then
+                local row, n, x = rows[y], 0, 0
+                while x < W do
+                    local v = fb[base + x + 1]
+                    local x1 = x + 1
+                    while x1 < W and fb[base + x1 + 1] == v do x1 = x1 + 1 end
+                    n = n + 1
+                    local tex = row[n]
+                    if not tex then
+                        tex = holder:CreateTexture(nil, "ARTWORK")
+                        tex:SetHeight(1)
+                        row[n] = tex
+                        r.textures = r.textures + 1
+                    end
+                    local w = x1 - x
+                    if tex._rx ~= x or tex._rw ~= w then
+                        tex._rx, tex._rw = x, w
+                        tex:SetPoint("TOPLEFT", holder, "TOPLEFT", x, -y)
+                        tex:SetWidth(w)
+                        calls = calls + 2
+                    end
+                    if tex._rv ~= v then
+                        tex._rv = v
+                        tex:SetColorTexture(R[v], G[v], B[v])
+                        calls = calls + 1
+                    end
+                    if n > row.n then tex:Show() end
+                    x = x1
+                end
+                for k = n + 1, row.n do row[k]:Hide() end
+                calls = calls + math.abs(n - row.n)
+                row.n = n
+                for i = base + 1, base + W do prev[i] = fb[i] end
+            end
+        end
+        return calls
+    end
+    r.Invalidate()
+    return r
+end
+
+local RENDERER_CTORS = { atlas = CreateAtlasRenderer, pixel = CreatePixelRenderer, runs = CreateRunsRenderer }
 
 ------------------------------------------------------------------------------
 -- UI
@@ -773,6 +865,9 @@ local BENCH_CASES = {
     { "atlas", "static", false },
     { "atlas", "sprites", false },
     { "atlas", "scroll", false },
+    { "runs", "static", false },
+    { "runs", "sprites", false },
+    { "runs", "scroll", false },
     { "pixel", "static", false },
     { "pixel", "sprites", false },
     { "pixel", "scroll", false },
@@ -945,12 +1040,139 @@ local function StartCpu(romName)
 end
 
 ------------------------------------------------------------------------------
+-- ROM picker: /fgb roms opens a window listing every installed game; clicking one
+-- starts it (through /fgb play, so it behaves exactly like typing the command).
+------------------------------------------------------------------------------
+local PICK_W, PICK_ROW_H, PICK_VISIBLE = 340, 34, 8
+local picker -- { frame, scroll, content, empty, rows = { button, ... } }
+
+local function PickerRowText(rom)
+    local save = SaveDB()[rom.sha1]
+    local cgb = rom.cgb == "required" and ", Color only" or rom.cgb == "supported" and ", Color" or ""
+    return format("%d KB, %s%s%s", rom.size / 1024, rom.cartName or "?", cgb,
+        save and (", saved " .. date("%Y-%m-%d %H:%M", save.time or 0)) or "")
+end
+
+local function PickerSetScroll(offset)
+    local maxOffset = math.max(0, picker.contentH - picker.scroll.viewH)
+    picker.offset = math.max(0, math.min(maxOffset, offset))
+    picker.scroll:SetVerticalScroll(picker.offset)
+end
+
+local function BuildPicker()
+    local f = CreateFrame("Frame", "ForeverGBPlayerRomPicker", UIParent)
+    f:SetFrameStrata("DIALOG")
+    f:SetClampedToScreen(true)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    f:SetSize(PICK_W, 36 + PICK_ROW_H * PICK_VISIBLE + 10)
+    f:SetPoint("CENTER")
+    f:Hide()
+    if type(UISpecialFrames) == "table" then -- Esc closes it, like Blizzard windows
+        table.insert(UISpecialFrames, "ForeverGBPlayerRomPicker")
+    end
+
+    local bg = f:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(f)
+    bg:SetColorTexture(0, 0, 0, 0.9)
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("TOPLEFT", f, "TOPLEFT", 10, -9)
+    title:SetText("Forever GB Player - choose a game")
+
+    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", f, "TOPRIGHT", 2, 2)
+    close:SetScript("OnClick", function() f:Hide() end)
+
+    local scroll = CreateFrame("ScrollFrame", nil, f)
+    scroll:SetPoint("TOPLEFT", f, "TOPLEFT", 6, -30)
+    scroll.viewH = PICK_ROW_H * PICK_VISIBLE
+    scroll:SetSize(PICK_W - 12, scroll.viewH)
+    local content = CreateFrame("Frame", nil, scroll)
+    content:SetSize(PICK_W - 12, scroll.viewH)
+    scroll:SetScrollChild(content)
+    scroll:EnableMouseWheel(true)
+    scroll:SetScript("OnMouseWheel", function(_, delta)
+        PickerSetScroll(picker.offset - delta * PICK_ROW_H * 2)
+    end)
+
+    local empty = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    empty:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -40)
+    empty:SetWidth(PICK_W - 28)
+    empty:SetJustifyH("LEFT")
+    empty:SetText("No games added yet.\n\n" .. NO_ROMS:gsub("^no games added yet%. ", ""))
+
+    picker = { frame = f, scroll = scroll, content = content, empty = empty, rows = {},
+               offset = 0, contentH = 0 }
+end
+
+local function PickerRow(i)
+    local row = picker.rows[i]
+    if row then return row end
+    row = CreateFrame("Button", nil, picker.content)
+    row:SetSize(PICK_W - 12, PICK_ROW_H - 2)
+    row:SetPoint("TOPLEFT", picker.content, "TOPLEFT", 0, -(i - 1) * PICK_ROW_H)
+    row:RegisterForClicks("LeftButtonUp")
+
+    local bg = row:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(row)
+    bg:SetColorTexture(1, 1, 1, i % 2 == 0 and 0.04 or 0.08)
+    local hl = row:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetAllPoints(row)
+    hl:SetColorTexture(0.53, 0.75, 0.44, 0.3) -- the addon's green
+    row:SetHighlightTexture(hl)
+
+    row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    row.name:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -4)
+    row.name:SetJustifyH("LEFT")
+    row.info = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.info:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 8, 4)
+    row.info:SetJustifyH("LEFT")
+
+    row:SetScript("OnClick", function(self)
+        picker.frame:Hide()
+        SlashCmdList.FOREVERGB("play " .. self.romName)
+    end)
+    picker.rows[i] = row
+    return row
+end
+
+local function ShowPicker()
+    if not picker then BuildPicker() end
+    local names = RomNames()
+    local playing = play.core and play.core.rom.name
+    for i, name in ipairs(names) do
+        local rom, row = romLibrary[name], PickerRow(i)
+        row.romName = name
+        local title = rom.title and rom.title ~= "" and rom.title or name
+        row.name:SetText(title .. "  |cff888888" .. name .. "|r"
+            .. (name == playing and "  |cff88ff88(playing)|r" or ""))
+        row.info:SetText(PickerRowText(rom))
+        row:Show()
+    end
+    for i = #names + 1, #picker.rows do picker.rows[i]:Hide() end
+    picker.empty[#names == 0 and "Show" or "Hide"](picker.empty)
+    picker.contentH = #names * PICK_ROW_H
+    picker.content:SetHeight(math.max(picker.contentH, picker.scroll.viewH))
+    PickerSetScroll(0)
+    picker.frame:Show()
+end
+
+local function TogglePicker()
+    if picker and picker.frame:IsShown() then picker.frame:Hide() else ShowPicker() end
+end
+
+------------------------------------------------------------------------------
 -- Slash command
 ------------------------------------------------------------------------------
 local HELP = {
     "/fgb play [rom] - play a ROM: click the screen for keyboard, Esc releases it",
     "    keys: arrows/WASD d-pad, ] = A, [ = B, Enter = Start, Backspace = Select",
-    "/fgb roms       - list converted ROMs and verify their checksums",
+    "/fgb roms       - open the game list: click a game to play it",
+    "/fgb roms verify - list converted ROMs in chat and verify their checksums",
     "/fgb stop       - stop and hide (also saves)",
     "/fgb            - show/hide the window",
     "/fgb scale N    - N physical pixels per GB pixel (default 3)",
@@ -963,13 +1185,14 @@ local HELP = {
 local DEBUG_HELP = {
     "/fgb bench      - run every renderer/pattern combo and print a table",
     "/fgb report     - print the latest rolling stats",
-    "/fgb atlas|pixel  - choose renderer",
+    "/fgb atlas|runs|pixel - choose renderer (pixel: 23,040 textures, can blank the UI)",
     "/fgb static|sprites|scroll - choose test pattern",
     "/fgb force      - toggle redrawing every segment every frame (no dirty check)",
     "/fgb logo [rom] - draw the ROM header's Nintendo logo",
     "/fgb tiles [rom] [hexoffset] - view ROM bytes as 2bpp tiles (one screen = 0x1680 bytes)",
     "/fgb cpu [rom]  - run the CPU core on a ROM; prints serial output (test results) + cost",
     "/fgb keys       - toggle key debug (prints every Game Boy button press/release)",
+    "/fgb clock      - show the cartridge clock (Pokemon Gold/Silver/Crystal) and when it was last saved",
     "/fgb sound [fade ms|mode envelope|steps|channels 1234] - sound tuning; prints sounds started/second",
 }
 
@@ -1024,6 +1247,15 @@ SlashCmdList.FOREVERGB = function(msg)
         sound.plays, sound.since = 0, GetTime()
     elseif cmd == "link" then
         if ForeverGBPlayer.Link then ForeverGBPlayer.Link.Command(arg) end
+    elseif cmd == "clock" then
+        local core = play.core
+        if not (core and core.hasRTC) then return Print("no game with a cartridge clock is loaded") end
+        local saved = SaveDB()[core.rom.sha1]
+        Print("cartridge clock now: %s (PC time %s)", RtcText(core.GetRTC()), date("%H:%M:%S"))
+        if saved and type(saved.rtc) == "table" then
+            Print("last saved: %s at %s, %s ago", RtcText(saved.rtc), date("%H:%M:%S", saved.rtc.time),
+                DurationText(time() - saved.rtc.time))
+        end
     elseif cmd == "keys" then
         keyDebug = not keyDebug
         Print("key debug %s - keyboard is %s, playing: %s", keyDebug and "ON" or "OFF",
@@ -1051,13 +1283,15 @@ SlashCmdList.FOREVERGB = function(msg)
         play.core, play.acc, play.heldFor = core, 0, 0
         state.pattern = "play"
         -- The atlas renderer only knows 4 shades; Game Boy Color output needs per-pixel colour.
-        state.renderer = core.cgb and "pixel" or "atlas"
+        state.renderer = core.cgb and "runs" or "atlas"
         if running then Activate(state.renderer, state.pattern, state.force) else Start() end
         if ForeverGBPlayer.Link then ForeverGBPlayer.Link.CoreChanged() end
         SetInputFocus(true)
         Print("play: %s (%s, %s) - 'emu' in the stats line = CPU+PPU ms per WoW frame",
-            rom.name, core.mbc, core.cgb and "Game Boy Color, pixel renderer" or "Game Boy, atlas renderer")
+            rom.name, core.mbc, core.cgb and "Game Boy Color, runs renderer" or "Game Boy, atlas renderer")
         Print("keys: %s", KEY_HELP)
+    elseif cmd == "roms" and arg:lower() ~= "verify" then
+        TogglePicker()
     elseif cmd == "roms" then
         local names = RomNames()
         if #names == 0 then Print(NO_ROMS) end
@@ -1090,7 +1324,7 @@ SlashCmdList.FOREVERGB = function(msg)
         Print("%s: %s%s", cmd, rom.name, cmd == "tiles" and format(" @ 0x%04X", view.offset) or "")
     elseif RENDERER_CTORS[cmd] then
         if cmd == "atlas" and state.pattern == "play" and play.core and play.core.cgb then
-            return Print("the atlas renderer is 4-shade only; Game Boy Color games use the pixel renderer")
+            return Print("the atlas renderer is 4-shade only; Game Boy Color games use the runs renderer")
         end
         state.renderer = cmd
         if running then Activate(state.renderer, state.pattern, state.force) else Start() end

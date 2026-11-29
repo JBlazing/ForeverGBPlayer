@@ -33,7 +33,9 @@ local Region = {}
 Region.__index = Region
 for _, m in ipairs({ "SetSize", "SetAllPoints", "SetText",
     "SetJustifyH", "SetFrameStrata", "SetClampedToScreen", "SetMovable", "EnableMouse",
-    "RegisterForDrag", "StartMoving", "StopMovingOrSizing", "RegisterEvent" }) do
+    "RegisterForDrag", "StartMoving", "StopMovingOrSizing", "RegisterEvent",
+    "SetWidth", "SetHeight", "SetScrollChild", "SetVerticalScroll", "EnableMouseWheel",
+    "SetHighlightTexture" }) do
     Region[m] = noop
 end
 -- Anchors are recorded so GetPoint returns them. Like WoW, SetPoint(point) alone means
@@ -74,6 +76,8 @@ function Region:Show() self._shown = true end
 function Region:Hide() self._shown = false end
 function Region:IsShown() return self._shown end
 function Region:SetScale(s) self._scale = s end
+function Region:SetFrameLevel(n) self._level = n end
+function Region:GetFrameLevel() return self._level or 1 end
 function Region:GetEffectiveScale() return 0.71 end
 function Region:SetScript(name, fn) self._scripts = self._scripts or {}; self._scripts[name] = fn end
 function Region:SetTexture(path, wh, wv, filter)
@@ -263,7 +267,7 @@ def test_roms(lua, slash):
         if not (sha_ok and size_ok and hdr_ok):
             sys.exit(f"ROM {name} failed verification")
 
-        slash("roms")
+        slash("roms verify")
         slash("logo " + name)
         print("  logo from ROM header (rows 56-71):")
         dump_fb(lua, 56, 72, 32, 128)
@@ -274,6 +278,39 @@ def test_roms(lua, slash):
         slash(f"tiles {name} 0x{best:X}")
         print(f"  tiles view @ 0x{best:X} (first 2 tile rows):")
         dump_fb(lua, 0, 16)
+    slash("stop")
+    test_rom_picker(lua, slash)
+
+
+def test_rom_picker(lua, slash):
+    """/fgb roms opens a window with one row per ROM; clicking a row starts that game."""
+    g = lua.globals()
+    names = list(g.ForeverGBPlayer.ListRoms().values())
+    slash("roms")
+    picker = g.ForeverGBPlayerRomPicker
+    if not (picker and picker._shown):
+        sys.exit("/fgb roms did not show the ROM picker")
+    click_row = lua.eval("""function(i)
+        local rows, n = {}, 0
+        for _, f in ipairs(ALL_FRAMES) do
+            if f.romName and f._shown then n = n + 1; rows[n] = f end
+        end
+        local row = rows[i]
+        row._scripts.OnClick(row, "LeftButton")
+        return n, row.romName
+    end""")
+    shown, name = click_row(len(names))  # the last game in the list
+    played = g.ForeverGBPlayer.play.core
+    ok = (shown == len(names) and name == names[-1] and not picker._shown
+          and played is not None and played.rom.name == name)
+    print(f"ROM picker: {shown} rows for {names}, clicked {name!r} -> "
+          f"playing {played.rom.name if played else None!r}: {'PASS' if ok else 'FAIL'}")
+    if not ok:
+        sys.exit("ROM picker test failed")
+    slash("roms")
+    slash("roms")  # toggles closed again
+    if picker._shown:
+        sys.exit("/fgb roms twice should close the picker")
     slash("stop")
 
 
@@ -346,7 +383,7 @@ def load_rom_into(lua, rom_path, name):
 
 
 def test_color_play(lua, slash):
-    """/fgb play cgb-acid2 must pick the pixel renderer and show the reference colours."""
+    """/fgb play cgb-acid2 must pick the runs renderer and show the reference colours."""
     ref_png = ROOT / "testroms" / "acid2" / "reference-cgb.png"
     if lua.globals().GBRomLibrary["cgb-acid2"] is None or not ref_png.exists():
         print("colour play test skipped: needs testroms/acid2/cgb-acid2.gbc and reference-cgb.png")
@@ -357,20 +394,34 @@ def test_color_play(lua, slash):
     for _ in range(60):
         g.MOCK_TICK(1 / 60)
     slash("atlas")  # must be refused for a CGB game
-    px = g.ForeverGBPlayer.renderers["pixel"].px
-    shown = lua.eval("""function(px)
+    runs = g.ForeverGBPlayer.renderers["runs"]
+    # Rebuild the picture from the runs: each shown texture covers [x, x + w) of its row,
+    # anchored where the renderer says, in the colour the mock recorded.
+    shown = lua.eval("""function(r, holder)
         local t = {}
-        for i = 1, 23040 do
-            local x = px[i]
-            local r, g, b = math.floor(x._r * 31 + 0.5), math.floor(x._g * 31 + 0.5), math.floor(x._b * 31 + 0.5)
-            t[i] = r + g * 32 + b * 1024
+        for y = 0, 143 do
+            local row, x = r.rows[y], 0
+            for k = 1, row.n do
+                local tex = row[k]
+                local p = tex._point
+                assert(tex._shown and p[2] == holder and p[4] == tex._rx and p[5] == -y, "run anchor")
+                assert(tex._rx == x, "runs must tile the row")
+                local v = math.floor(tex._r * 31 + 0.5) + math.floor(tex._g * 31 + 0.5) * 32
+                    + math.floor(tex._b * 31 + 0.5) * 1024
+                for i = 1, tex._rw do t[#t + 1] = v end
+                x = x + tex._rw
+            end
+            assert(x == 160, "row " .. y .. " covers " .. x .. " pixels")
+            for k = row.n + 1, #row do assert(not row[k]._shown, "spare run texture left shown") end
         end
-        return table.concat(t, ",")
-    end""")(px)
+        return table.concat(t, ","), r.textures
+    end""")(runs, runs.frame)
+    shown, textures = shown
     ours = [int(v) for v in shown.split(",")]
     ref = reference_rgb555(ref_png)
     bad = sum(1 for a, b in zip(ours, ref) if a != b)
-    print(f"play cgb-acid2 through pixel renderer (colour): {'MATCH' if bad == 0 else f'{bad} pixels differ'}")
+    print(f"play cgb-acid2 through runs renderer (colour, {textures} textures): "
+          f"{'MATCH' if bad == 0 else f'{bad} pixels differ'}")
     slash("stop")
     if bad:
         sys.exit("colour play test failed")

@@ -11,7 +11,8 @@ renderer benchmark (`/fgb bench`) is still in here.
 | name    | textures | per changed region                                        |
 |---------|----------|------------------------------------------------------------|
 | `atlas` | 5,760    | `SetTexCoord` into a 64x64 atlas of all 256 four-pixel patterns |
-| `pixel` | 23,040   | `SetColorTexture` per 1x1 pixel                             |
+| `runs`  | varies   | one `SetColorTexture` texture per run of equal colour in a row (Color games) |
+| `pixel` | 23,040   | `SetColorTexture` per 1x1 pixel (debug only: blanks the whole UI on WoW Forever) |
 
 Both only touch regions that changed since the last frame (`/fgb force` disables that).
 
@@ -71,7 +72,8 @@ Each 16 KB bank is one Lua string. The byte at address `A` is `string.byte(rom.b
 
 **Accepted files:** `.gb` and `.gbc`. `.gba` is rejected because it's a different console with an ARM CPU.
 
-In game: `/fgb roms` recomputes the checksums from the loaded data. `/fgb logo` draws the
+In game: `/fgb roms` opens a window listing every game (click one to play it), and
+`/fgb roms verify` recomputes the checksums from the loaded data. `/fgb logo` draws the
 header's Nintendo logo. `/fgb tiles <rom> 0x4350` shows the bytes as 2bpp tiles.
 Both views go through the renderer.
 
@@ -93,7 +95,7 @@ Status:
 - **PPU (DMG):** a scanline renderer with STAT/LYC interrupts. It matches `dmg-acid2` pixel for pixel.
 - **Game Boy Color:** used for ROMs whose header supports or requires it. It includes VRAM and WRAM banking, colour
   palettes, tile attributes, CGB sprite priority, general and HBlank DMA, and double speed.
-  It matches `cgb-acid2` pixel for pixel. Colour games draw through the `pixel` renderer.
+  It matches `cgb-acid2` pixel for pixel. Colour games draw through the `runs` renderer.
 - **Battery saves:** cartridge RAM is stored in `ForeverGBPlayerDB` (SavedVariables), keyed by ROM SHA-1.
   It's written on logout, `/reload`, `/fgb stop` or a ROM switch, and loaded on `/fgb play`.
 - **Real-time clock (MBC3):** Pokémon Gold, Silver and Crystal's clock follows the PC's clock and is saved with
